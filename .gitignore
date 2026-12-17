@@ -22,3 +22,25 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+*.pdb
+
+# Local environment & OS files
+.env
+.env.*
+!.env.example
+Thumbs.db
+desktop.ini
+
+# Local AI / agent directories
+.gemini/
+.claude/
+.cursor/
+
+# Local runtime / downloaded binaries
+*.zip
+bin/
+etc/
+www/
