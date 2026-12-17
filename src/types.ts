@@ -250,7 +250,6 @@ export interface StackSetupStatus {
   has_php: boolean;
   has_mysql: boolean;
   is_complete: boolean;
-  detected_laragon_bin: string | null;
 }
 
 export interface StackInstallProgress {
@@ -280,7 +279,7 @@ export interface FirstRunStatus {
   php_found: boolean;
   mysql_found: boolean;
   missing_components: string[];
-  laragon_bin: string | null;
+  manifest_url: string | null;
 }
 
 export interface StackInstallSummary {

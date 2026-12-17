@@ -1,0 +1,25 @@
+{
+  "apache": [
+    {
+      "version": "",
+      "url": "",
+      "sha256": ""
+    }
+  ],
+  "php": [
+    {
+      "version": "",
+      "url": "",
+      "sha256": "",
+      "thread_safe": true
+    }
+  ],
+  "mysql": [
+    {
+      "version": "",
+      "url": "",
+      "sha256": ""
+    }
+  ]
+}
+

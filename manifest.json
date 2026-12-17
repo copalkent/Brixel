@@ -1,0 +1,30 @@
+{
+  "apache": [
+    {
+      "version": "REPLACE_WITH_APACHE_VERSION",
+      "url": "REPLACE_WITH_URL",
+      "sha256": "REPLACE_WITH_SHA256",
+      "vs_build": "VS17",
+      "arch": "x64"
+    }
+  ],
+  "php": [
+    {
+      "version": "REPLACE_WITH_PHP_VERSION",
+      "url": "REPLACE_WITH_URL",
+      "sha256": "REPLACE_WITH_SHA256",
+      "vs_build": "VS17",
+      "arch": "x64",
+      "thread_safe": true
+    }
+  ],
+  "mysql": [
+    {
+      "version": "REPLACE_WITH_MYSQL_VERSION",
+      "url": "REPLACE_WITH_URL",
+      "sha256": "REPLACE_WITH_SHA256",
+      "arch": "x64"
+    }
+  ]
+}
+

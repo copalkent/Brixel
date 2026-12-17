@@ -18,7 +18,7 @@ use php_config::{
 };
 use process::{LogEntry, ProcessManager, ServiceKind, ServiceStatus};
 use stack_installer::{
-    check_first_run_status, import_from_laragon, install_default_stack, FirstRunStatus,
+    check_first_run_status, install_default_stack, FirstRunStatus,
     StackInstallSummary,
 };
 use std::path::PathBuf;
@@ -527,31 +527,6 @@ async fn install_default_stack_cmd(
 }
 
 #[tauri::command]
-async fn import_from_laragon_cmd(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    laragon_bin: Option<String>,
-) -> Result<StackInstallSummary, String> {
-    let bin_path = match laragon_bin {
-        Some(p) if !p.trim().is_empty() => std::path::PathBuf::from(p.trim()),
-        _ => stack_installer::detect_laragon_bin()
-            .ok_or_else(|| "No Laragon installation detected at C:\\laragon\\bin or D:\\laragon\\bin.".to_string())?,
-    };
-    if !bin_path.is_dir() {
-        return Err(format!(
-            "Laragon bin folder not found at {}.",
-            bin_path.display()
-        ));
-    }
-    let mut cfg = state.config.lock().unwrap().clone();
-    let summary = import_from_laragon(Some(&app), &mut cfg, &state.process_mgr, &bin_path)?;
-    cfg.first_launch_completed = true;
-    save_config_to_root(std::path::Path::new(&cfg.root_path), &cfg)?;
-    *state.config.lock().unwrap() = cfg;
-    Ok(summary)
-}
-
-#[tauri::command]
 fn dismiss_first_run_setup(state: State<AppState>) -> Result<BrixelConfig, String> {
     let mut cfg = state.config.lock().unwrap().clone();
     cfg.first_launch_completed = true;
@@ -806,7 +781,6 @@ pub fn run() {
             install_verified_package,
             get_first_run_status,
             install_default_stack_cmd,
-            import_from_laragon_cmd,
             dismiss_first_run_setup,
             skip_php_version,
             snooze_security_prompt,

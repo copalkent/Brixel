@@ -97,10 +97,6 @@ export const api = {
 
   getFirstRunStatus: () => invoke<FirstRunStatus>("get_first_run_status"),
   installDefaultStack: () => invoke<StackInstallSummary>("install_default_stack_cmd"),
-  importFromLaragon: (laragonBin?: string | null) =>
-    invoke<StackInstallSummary>("import_from_laragon_cmd", {
-      laragonBin: laragonBin ?? null,
-    }),
   dismissFirstRunSetup: () => invoke<BrixelConfig>("dismiss_first_run_setup"),
 };
 

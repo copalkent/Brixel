@@ -110,8 +110,11 @@ export function App() {
   const [stackBusy, setStackBusy] = React.useState(false);
   const [stackError, setStackError] = React.useState<string | null>(null);
   const [stackLastAction, setStackLastAction] = React.useState<
-    "install" | "laragon" | null
+    "install" | null
   >(null);
+  // Session-only guard: set when the user explicitly clicks "Not Now" so the
+  // First-Run Setup dialog does not immediately re-open during this session.
+  const setupDismissedRef = React.useRef(false);
 
   const [toast, setToast] = React.useState<{ type: "success" | "error"; msg: string } | null>(
     null
@@ -161,11 +164,13 @@ export function App() {
     }
   }, [notify]);
 
-  const refreshFirstRunStatus = React.useCallback(async () => {
+  const refreshFirstRunStatus = React.useCallback(async (opts?: { autoOpen?: boolean }) => {
     try {
       const st = await api.getFirstRunStatus();
       setFirstRunStatus(st);
-      if (st.needs_setup) {
+      // Auto-open whenever any required binary is missing, regardless of
+      // `first_launch_completed`; only a manual "Not Now" suppresses it for this session.
+      if (opts?.autoOpen !== false && st.needs_setup && !setupDismissedRef.current) {
         setSetupMode("first-run");
       }
       return st;
@@ -297,10 +302,23 @@ export function App() {
   const apacheFound = apacheSvc?.executable_found ?? false;
   const mysqlFound = mysqlSvc?.executable_found ?? false;
 
+  // Required binaries: Apache httpd.exe, MySQL mysqld.exe, and PHP php.exe.
+  const setupComplete = Boolean(activePhp && apacheFound && mysqlFound);
+
+  const openSetupDialog = React.useCallback(
+    async (mode: "first-run" | "manual" = "first-run") => {
+      setStackError(null);
+      const st = await refreshFirstRunStatus({ autoOpen: false });
+      if (st) {
+        setSetupMode(mode);
+      }
+    },
+    [refreshFirstRunStatus]
+  );
+
   const handleStartAll = async () => {
-    if (!apacheFound || !mysqlFound || !activePhp) {
-      await refreshFirstRunStatus();
-      setSetupMode("manual");
+    if (!setupComplete) {
+      await openSetupDialog("first-run");
       return;
     }
     setBusyService("all");
@@ -334,9 +352,10 @@ export function App() {
     try {
       const summary = await api.installDefaultStack();
       await refreshCoreState();
-      const st = await api.getFirstRunStatus();
-      setFirstRunStatus(st);
-      setSetupMode(null);
+      const st = await refreshFirstRunStatus({ autoOpen: false });
+      if (st && !st.needs_setup) {
+        setSetupMode(null);
+      }
       notify(
         "success",
         `Installed ${summary.php_folder ?? "PHP"}, ${summary.apache_folder ?? "Apache"}, ${summary.mysql_folder ?? "MySQL"}.`
@@ -348,25 +367,40 @@ export function App() {
     }
   };
 
-  const handleImportLaragon = async () => {
-    setStackBusy(true);
+  const handleSaveManifestUrl = async (url: string) => {
+    const updated = await api.updateSettings({
+      rootPath: config?.root_path ?? null,
+      projectsDir: config?.projects_dir ?? null,
+      apachePort: config?.apache_port ?? 80,
+      apacheSslPort: config?.apache_ssl_port ?? 443,
+      mysqlPort: config?.mysql_port ?? 3306,
+      manifestUrl: url,
+      autoApplySameBranchSecurityPatches:
+        config?.auto_apply_same_branch_security_patches ?? false,
+      autoUpdateHosts: config?.auto_update_hosts ?? true,
+    });
+    setConfig(updated);
     setStackError(null);
-    setStackLastAction("laragon");
-    setStackProgress(null);
+    await refreshFirstRunStatus({ autoOpen: false });
+    notify("success", "Manifest URL saved to brixel.config.json.");
+  };
+
+  const handleOpenBinFolder = async () => {
+    const root = firstRunStatus?.root_path || config?.root_path || "C:\\Brixel";
+    const binPath = `${root}\\bin`;
     try {
-      const summary = await api.importFromLaragon(firstRunStatus?.laragon_bin);
-      await refreshCoreState();
-      const st = await api.getFirstRunStatus();
-      setFirstRunStatus(st);
-      setSetupMode(null);
-      notify(
-        "success",
-        `Imported ${summary.php_folder ?? "PHP"}, ${summary.apache_folder ?? "Apache"}, ${summary.mysql_folder ?? "MySQL"} from Laragon.`
-      );
+      await openPath(binPath);
     } catch (err) {
-      setStackError(String(err));
-    } finally {
-      setStackBusy(false);
+      notify("error", String(err));
+    }
+  };
+
+  const handleRescanSetup = async () => {
+    await refreshCoreState();
+    const st = await refreshFirstRunStatus({ autoOpen: false });
+    if (st && !st.needs_setup) {
+      setSetupMode(null);
+      notify("success", "All required binaries detected.");
     }
   };
 
@@ -687,7 +721,7 @@ export function App() {
             </DropdownMenu>
 
             {!activePhp || !apacheFound || !mysqlFound ? (
-              <button type="button" onClick={() => setSetupMode("manual")}>
+              <button type="button" onClick={() => openSetupDialog("first-run")}>
                 <Badge variant="warning">Setup Needed</Badge>
               </button>
             ) : hasPatchOrAppUpdate ? (
@@ -873,7 +907,7 @@ export function App() {
                   <Button
                     variant="link"
                     size="xs"
-                    onClick={() => setSetupMode("manual")}
+                    onClick={() => openSetupDialog("first-run")}
                     className="text-[#f59e0b]"
                   >
                     Install
@@ -923,7 +957,7 @@ export function App() {
                   <Button
                     variant="link"
                     size="xs"
-                    onClick={() => setSetupMode("manual")}
+                    onClick={() => openSetupDialog("first-run")}
                     className="text-[#f59e0b]"
                   >
                     Install
@@ -990,7 +1024,7 @@ export function App() {
                   <Button
                     variant="link"
                     size="xs"
-                    onClick={() => setSetupMode("manual")}
+                    onClick={() => openSetupDialog("first-run")}
                     className="text-[#f59e0b]"
                   >
                     Install
@@ -1161,23 +1195,21 @@ export function App() {
             error={stackError}
             mode={setupMode}
             lastAction={stackLastAction}
+            manifestUrl={config.manifest_url}
             onInstallDefault={handleInstallDefaultStack}
-            onImportLaragon={handleImportLaragon}
+            onOpenBinFolder={handleOpenBinFolder}
+            onSaveManifestUrl={handleSaveManifestUrl}
+            onRescan={handleRescanSetup}
             onSkip={async () => {
-              if (setupMode === "first-run") {
-                try {
-                  await api.dismissFirstRunSetup();
-                } catch {
-                  // ignore
-                }
+              setupDismissedRef.current = true;
+              try {
+                await api.dismissFirstRunSetup();
+              } catch {
+                // ignore
               }
               setSetupMode(null);
             }}
-            onRetry={
-              stackLastAction === "laragon"
-                ? handleImportLaragon
-                : handleInstallDefaultStack
-            }
+            onRetry={handleInstallDefaultStack}
             onClose={() => setSetupMode(null)}
           />
         )}

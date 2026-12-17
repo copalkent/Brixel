@@ -1,0 +1,34 @@
+{
+  "php": [
+    {
+      "version": "8.4.x",
+      "folder_name": "php-8.4.x-Win32-vs17-x64",
+      "url": "https://windows.php.net/downloads/releases/php-8.4.x-Win32-vs17-x64.zip",
+      "sha256": "<RUN: Get-FileHash -Algorithm SHA256 php-8.4.x-Win32-vs17-x64.zip>",
+      "vs_build": "vs17",
+      "arch": "x64",
+      "thread_safe": true
+    }
+  ],
+  "apache": [
+    {
+      "version": "2.4.x",
+      "folder_name": "httpd-2.4.x-win64-VS17",
+      "url": "https://www.apachelounge.com/download/VS17/binaries/httpd-2.4.x-win64-VS17.zip",
+      "sha256": "<RUN: Get-FileHash -Algorithm SHA256 httpd-2.4.x-win64-VS17.zip>",
+      "vs_build": "vs17",
+      "arch": "x64"
+    }
+  ],
+  "mysql": [
+    {
+      "version": "8.4.x",
+      "folder_name": "mysql-8.4.x-winx64",
+      "url": "https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-8.4.x-winx64.zip",
+      "sha256": "<RUN: Get-FileHash -Algorithm SHA256 mysql-8.4.x-winx64.zip>",
+      "arch": "x64"
+    }
+  ],
+  "cves": []
+}
+

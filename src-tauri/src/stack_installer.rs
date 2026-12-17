@@ -14,13 +14,16 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub const DEFAULT_MANIFEST_URL: &str =
+    "https://raw.githubusercontent.com/copalkent/brixel/main/manifest.json";
 
 pub const DEFAULT_PHP_EXTENSIONS: &[&str] = &[
     "curl",
@@ -42,7 +45,6 @@ pub struct FirstRunStatus {
     pub php_found: bool,
     pub mysql_found: bool,
     pub missing_components: Vec<String>,
-    pub laragon_bin: Option<String>,
     pub manifest_url: Option<String>,
 }
 
@@ -77,21 +79,7 @@ pub struct ResolvedStackPlan {
     pub mysql: ManifestBinaryPackage,
 }
 
-pub fn detect_laragon_bin() -> Option<PathBuf> {
-    [r"C:\laragon\bin", r"D:\laragon\bin"]
-        .iter()
-        .map(Path::new)
-        .find(|path| {
-            path.is_dir()
-                && (path.join("php").is_dir()
-                    || path.join("apache").is_dir()
-                    || path.join("mysql").is_dir())
-        })
-        .map(|p| p.to_path_buf())
-}
-
-/// Checks whether `bin/apache/`, `bin/php/`, and `bin/mysql/` each have at least one valid executable,
-/// and detects `C:\laragon\bin` or `D:\laragon\bin` if present.
+/// Checks whether `bin/apache/`, `bin/php/`, and `bin/mysql/` each have at least one valid executable.
 pub fn check_first_run_status(cfg: &BrixelConfig) -> FirstRunStatus {
     let inv = scan_installed_versions(cfg);
     let apache_found = !inv.apache.is_empty();
@@ -109,7 +97,6 @@ pub fn check_first_run_status(cfg: &BrixelConfig) -> FirstRunStatus {
         missing_components.push("mysql".to_string());
     }
 
-    let laragon_bin = detect_laragon_bin().map(|p| p.to_string_lossy().to_string());
     let manifest_url = cfg
         .manifest_url
         .as_ref()
@@ -124,7 +111,6 @@ pub fn check_first_run_status(cfg: &BrixelConfig) -> FirstRunStatus {
         php_found,
         mysql_found,
         missing_components,
-        laragon_bin,
         manifest_url,
     }
 }
@@ -195,12 +181,25 @@ fn emit_stack_progress(
     }
 }
 
+fn find_bundled_zip(resource_stack_dir: &Path, prefix: &str) -> Option<(String, PathBuf)> {
+    let entries = fs::read_dir(resource_stack_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_lowercase();
+            if lower.starts_with(prefix) && lower.ends_with(".zip") {
+                let folder = name.trim_end_matches(".zip").trim_end_matches(".ZIP").to_string();
+                return Some((folder, p));
+            }
+        }
+    }
+    None
+}
+
 async fn resolve_default_stack_plan(cfg: &BrixelConfig) -> Result<ResolvedStackPlan, String> {
     let manifest_url = validate_manifest_url(&cfg.manifest_url)?
-        .ok_or_else(|| {
-            "No stack manifest.json URL is configured. Set a verified manifest.json URL in Settings (or use 'Import from Laragon' / place binaries manually in C:\\Brixel\\bin\\)."
-                .to_string()
-        })?;
+        .unwrap_or_else(|| DEFAULT_MANIFEST_URL.to_string());
 
     let client = reqwest::Client::builder()
         .user_agent("Brixel/0.1")
@@ -212,9 +211,13 @@ async fn resolve_default_stack_plan(cfg: &BrixelConfig) -> Result<ResolvedStackP
         .get(&manifest_url)
         .send()
         .await
-        .map_err(|e| format!("Failed to fetch stack manifest: {e}"))?;
+        .map_err(|_| {
+            "Stack manifest not found yet. Publish manifest.json to your repo or extract Apache, PHP, and MySQL into C:\\Brixel\\bin\\.".to_string()
+        })?;
     if !resp.status().is_success() {
-        return Err(format!("Stack manifest returned HTTP {}", resp.status()));
+        return Err(
+            "Stack manifest not found yet. Publish manifest.json to your repo or extract Apache, PHP, and MySQL into C:\\Brixel\\bin\\.".to_string()
+        );
     }
     let manifest: BrixelManifest = resp
         .json()
@@ -352,13 +355,45 @@ pub async fn install_default_stack(
     cfg: &mut BrixelConfig,
     _process_mgr: &ProcessManager,
 ) -> Result<StackInstallSummary, String> {
+    let root = PathBuf::from(&cfg.root_path);
+    let downloads_dir = root.join("tmp").join("downloads");
+
+    // 1. Check local bundled archives in resources/stack/ first (offline-capable)
+    if let Some(handle) = app {
+        if let Ok(res_dir) = handle.path().resource_dir() {
+            let stack_res = res_dir.join("resources").join("stack");
+            if stack_res.is_dir() {
+                if let (Some((php_f, php_z)), Some((ap_f, ap_z)), Some((my_f, my_z))) = (
+                    find_bundled_zip(&stack_res, "php"),
+                    find_bundled_zip(&stack_res, "httpd"),
+                    find_bundled_zip(&stack_res, "mysql"),
+                ) {
+                    emit_stack_progress(app, 1, 4, "extracting", 20, "Extracting bundled PHP...");
+                    safe_extract_zip(&php_z, &root.join("bin").join("php").join(&php_f))?;
+                    emit_stack_progress(app, 2, 4, "extracting", 45, "Extracting bundled Apache...");
+                    safe_extract_zip(&ap_z, &root.join("bin").join("apache").join(&ap_f))?;
+                    emit_stack_progress(app, 3, 4, "extracting", 70, "Extracting bundled MySQL...");
+                    safe_extract_zip(&my_z, &root.join("bin").join("mysql").join(&my_f))?;
+                    emit_stack_progress(app, 4, 4, "configuring", 90, "Configuring bundled stack...");
+                    configure_installed_stack(cfg, &php_f, &ap_f, &my_f)?;
+                    emit_stack_progress(app, 4, 4, "complete", 100, "Bundled stack installed.");
+                    return Ok(StackInstallSummary {
+                        php_folder: Some(php_f.clone()),
+                        apache_folder: Some(ap_f.clone()),
+                        mysql_folder: Some(my_f.clone()),
+                        root_path: cfg.root_path.clone(),
+                        source: "bundled".to_string(),
+                        message: format!("Installed bundled {php_f}, {ap_f}, and {my_f}."),
+                    });
+                }
+            }
+        }
+    }
+
     emit_stack_progress(app, 0, 4, "resolving", 5, "Resolving compatible Windows x64 stack...");
     let plan = resolve_default_stack_plan(cfg).await.inspect_err(|e| {
         emit_stack_progress(app, 0, 4, "error", 0, e);
     })?;
-
-    let root = PathBuf::from(&cfg.root_path);
-    let downloads_dir = root.join("tmp").join("downloads");
 
     let php_folder = download_verify_extract(
         app,
@@ -429,80 +464,6 @@ pub async fn install_default_stack(
     })
 }
 
-/// Imports existing Apache, PHP, and MySQL folders from a local Laragon `bin/` directory.
-pub fn import_from_laragon(
-    app: Option<&AppHandle>,
-    cfg: &mut BrixelConfig,
-    _process_mgr: &ProcessManager,
-    src_bin: &Path,
-) -> Result<StackInstallSummary, String> {
-    if !src_bin.is_dir() {
-        return Err(format!(
-            "Laragon bin directory does not exist: {}",
-            src_bin.display()
-        ));
-    }
-
-    let root = PathBuf::from(&cfg.root_path);
-    let mut imported_php = None;
-    let mut imported_apache = None;
-    let mut imported_mysql = None;
-
-    emit_stack_progress(app, 1, 4, "extracting", 20, "Importing PHP from Laragon...");
-    if let Some((folder, src)) = find_first_subdir_with_exe(&src_bin.join("php"), "php.exe") {
-        let dst = root.join("bin").join("php").join(&folder);
-        if !dst.exists() {
-            copy_dir_recursive(&src, &dst)?;
-        }
-        imported_php = Some(folder);
-    }
-
-    emit_stack_progress(app, 2, 4, "extracting", 45, "Importing Apache from Laragon...");
-    if let Some((folder, src)) = find_first_subdir_with_exe(&src_bin.join("apache"), "bin\\httpd.exe") {
-        let dst = root.join("bin").join("apache").join(&folder);
-        if !dst.exists() {
-            copy_dir_recursive(&src, &dst)?;
-        }
-        imported_apache = Some(folder);
-    }
-
-    emit_stack_progress(app, 3, 4, "extracting", 70, "Importing MySQL from Laragon...");
-    if let Some((folder, src)) = find_first_subdir_with_exe(&src_bin.join("mysql"), "bin\\mysqld.exe") {
-        let dst = root.join("bin").join("mysql").join(&folder);
-        if !dst.exists() {
-            copy_dir_recursive(&src, &dst)?;
-        }
-        imported_mysql = Some(folder);
-    }
-
-    emit_stack_progress(app, 4, 4, "configuring", 90, "Configuring imported binaries...");
-    if let Some(ref php_f) = imported_php {
-        let _ = initialize_default_php_ini(&root.join("bin").join("php").join(php_f));
-        let _ = switch_php_version(cfg, php_f);
-    }
-    if let Some(ref ap_f) = imported_apache {
-        cfg.active_apache_version = Some(ap_f.clone());
-    }
-    if let Some(ref my_f) = imported_mysql {
-        cfg.active_mysql_version = Some(my_f.clone());
-        let _ = initialize_mysql_data_dir(&root, my_f);
-    }
-
-    emit_stack_progress(app, 4, 4, "complete", 100, "Laragon binaries imported.");
-    Ok(StackInstallSummary {
-        message: format!(
-            "Imported from {}: PHP={}, Apache={}, MySQL={}.",
-            src_bin.display(),
-            imported_php.as_deref().unwrap_or("none"),
-            imported_apache.as_deref().unwrap_or("none"),
-            imported_mysql.as_deref().unwrap_or("none"),
-        ),
-        php_folder: imported_php,
-        apache_folder: imported_apache,
-        mysql_folder: imported_mysql,
-    })
-}
-
 fn configure_installed_stack(
     cfg: &mut BrixelConfig,
     php_folder: &str,
@@ -558,6 +519,26 @@ fn initialize_mysql_data_dir(root: &Path, mysql_folder: &str) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+/// Finds the best PHP subfolder for import: prefers a Thread Safe build
+/// (`php8apache2_4.dll` present) so Apache can load PHP as a module, newest folder first.
+fn find_php_subdir_for_import(base: &Path) -> Option<(String, PathBuf)> {
+    let entries = fs::read_dir(base).ok()?;
+    let mut candidates: Vec<(bool, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_dir() && p.join("php.exe").is_file() {
+                let is_ts = p.join("php8apache2_4.dll").is_file();
+                Some((is_ts, e.file_name().to_string_lossy().to_string(), p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.into_iter().next().map(|(_, name, path)| (name, path))
 }
 
 fn find_first_subdir_with_exe(base: &Path, rel_exe: &str) -> Option<(String, PathBuf)> {
@@ -652,5 +633,20 @@ mod tests {
         let mut bad_url = valid_plan;
         bad_url.apache.url = "ftp://bad.example.com/httpd.zip".to_string();
         assert!(validate_stack_plan(&bad_url).is_err());
+    }
+
+    #[test]
+    fn first_run_status_reports_missing_components() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("Brixel");
+        let cfg = crate::config::load_or_init_config(&root).unwrap();
+        let status = check_first_run_status(&cfg);
+        assert!(status.needs_setup);
+        assert!(!status.apache_found);
+        assert!(!status.php_found);
+        assert!(!status.mysql_found);
+        assert_eq!(status.missing_components.len(), 3);
+        assert_eq!(status.root_path, cfg.root_path);
+        assert!(status.manifest_url.is_none());
     }
 }
