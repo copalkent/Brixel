@@ -1,0 +1,555 @@
+use crate::config::{
+    atomic_write_file, effective_projects_dir, to_apache_slash_path, BrixelConfig,
+};
+use crate::process::{
+    apache_httpd_exe, find_apache_installation, generate_brixel_httpd_conf, test_apache_config,
+};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub const WINDOWS_HOSTS_PATH: &str = r"C:\Windows\System32\drivers\etc\hosts";
+const BEGIN_MARKER: &str = "# BEGIN BRIXEL";
+const END_MARKER: &str = "# END BRIXEL";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectVhost {
+    pub name: String,
+    pub domain: String,
+    pub project_path: String,
+    pub document_root: String,
+    pub is_public_root: bool,
+    pub is_linked: bool,
+    pub conf_path: String,
+    pub hosts_synced: bool,
+    pub collision_warning: Option<String>,
+    pub exists_on_disk: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VhostSyncResult {
+    pub projects: Vec<ProjectVhost>,
+    pub removed_stale_confs: Vec<String>,
+    pub apache_validated: bool,
+    pub validation_message: Option<String>,
+}
+
+pub struct WatcherState {
+    watcher: Mutex<Option<RecommendedWatcher>>,
+    watched_dir: Mutex<Option<PathBuf>>,
+}
+
+impl WatcherState {
+    pub fn new() -> Self {
+        Self {
+            watcher: Mutex::new(None),
+            watched_dir: Mutex::new(None),
+        }
+    }
+
+    pub fn watch_directory<F>(&self, dir: &Path, on_change: F) -> Result<(), String>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        if !dir.exists() || !dir.is_dir() {
+            return Err(format!("Cannot watch missing directory: {}", dir.display()));
+        }
+
+        let mut watched_guard = self.watched_dir.lock().unwrap();
+        if watched_guard.as_deref() == Some(dir) {
+            return Ok(());
+        }
+
+        let callback = std::sync::Arc::new(on_change);
+        let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+            if let Ok(event) = res {
+                match event.kind {
+                    EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(_) => {
+                        callback();
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .map_err(|e| format!("Failed to initialize directory watcher: {e}"))?;
+
+        watcher
+            .watch(dir, RecursiveMode::NonRecursive)
+            .map_err(|e| format!("Failed to watch {}: {e}", dir.display()))?;
+
+        *self.watcher.lock().unwrap() = Some(watcher);
+        *watched_guard = Some(dir.to_path_buf());
+        Ok(())
+    }
+}
+
+/// Converts a folder name (e.g., "My System v2") into a valid lowercase `.test` hostname (`my-system-v2.test`).
+pub fn sanitize_domain_slug(folder_name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in folder_name.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "project".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Validates a `.test` domain name strictly so no unsafe characters can enter Apache `.conf` or `hosts`.
+pub fn validate_test_domain(domain: &str) -> Result<String, String> {
+    let d = domain.trim().to_lowercase();
+    let re = Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.test$")
+        .unwrap();
+    if !re.is_match(&d) {
+        return Err(format!(
+            "Invalid .test domain '{domain}'. Only lowercase letters, digits, hyphens, and .test TLD are allowed."
+        ));
+    }
+    Ok(d)
+}
+
+/// Detects `<project>/public/index.php` (Laravel/Symfony) and returns `(DocumentRoot, is_public_root)`.
+pub fn detect_document_root(project_dir: &Path) -> (PathBuf, bool) {
+    let public_dir = project_dir.join("public");
+    if public_dir.join("index.php").is_file() {
+        (public_dir, true)
+    } else {
+        (project_dir.to_path_buf(), false)
+    }
+}
+
+/// Generates an Apache VirtualHost `.conf` block using forward slashes and `<Directory>` permissions.
+pub fn render_vhost_conf(
+    domain: &str,
+    doc_root: &Path,
+    port: u16,
+    logs_dir: &Path,
+) -> Result<String, String> {
+    let clean_domain = validate_test_domain(domain)?;
+    let doc_slash = to_apache_slash_path(doc_root);
+    let log_slash = to_apache_slash_path(logs_dir);
+    let slug = clean_domain.trim_end_matches(".test");
+
+    Ok(format!(
+        r#"# Auto-generated by Brixel for {clean_domain}
+<VirtualHost *:{port}>
+    ServerName {clean_domain}
+    ServerAlias www.{clean_domain}
+    DocumentRoot "{doc_slash}"
+
+    <Directory "{doc_slash}">
+        Options Indexes FollowSymLinks
+        AllowOverride All
+        Require all granted
+        DirectoryIndex index.php index.html index.htm
+    </Directory>
+
+    ErrorLog "{log_slash}/vhost-{slug}-error.log"
+    CustomLog "{log_slash}/vhost-{slug}-access.log" common
+</VirtualHost>
+"#
+    ))
+}
+
+/// Discovers projects in `effective_projects_dir` + `linked_projects`, resolves collisions,
+/// and returns structured project definitions.
+pub fn scan_projects(cfg: &BrixelConfig) -> Vec<ProjectVhost> {
+    let root = Path::new(&cfg.root_path);
+    let sites_dir = root.join("etc").join("apache2").join("sites-enabled");
+    let projects_base = effective_projects_dir(cfg);
+    let synced_hosts = read_brixel_hosts_entries().unwrap_or_default();
+
+    struct RawCandidate {
+        name: String,
+        path: PathBuf,
+        preferred_domain: Option<String>,
+        is_linked: bool,
+    }
+
+    let mut raw_list: Vec<RawCandidate> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+
+    if projects_base.is_dir() {
+        if let Ok(entries) = fs::read_dir(&projects_base) {
+            let mut dirs: Vec<(String, PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if p.is_dir() && !name.starts_with('.') {
+                        Some((name, p))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+            for (name, p) in dirs {
+                let norm = p.to_string_lossy().to_lowercase();
+                if seen_paths.insert(norm) {
+                    raw_list.push(RawCandidate {
+                        name,
+                        path: p,
+                        preferred_domain: None,
+                        is_linked: false,
+                    });
+                }
+            }
+        }
+    }
+
+    for linked in &cfg.linked_projects {
+        let p = PathBuf::from(&linked.path);
+        let norm = p.to_string_lossy().to_lowercase();
+        if seen_paths.insert(norm) {
+            raw_list.push(RawCandidate {
+                name: linked.name.clone(),
+                path: p,
+                preferred_domain: linked.domain.clone(),
+                is_linked: true,
+            });
+        }
+    }
+
+    // Track base slug usage for collision detection and automatic resolution
+    let mut domain_counts: HashMap<String, usize> = HashMap::new();
+    let mut assigned_domains: HashSet<String> = HashSet::new();
+    let mut results = Vec::new();
+
+    for cand in raw_list {
+        let base_slug = match cand.preferred_domain {
+            Some(ref d) => {
+                let stripped = d.trim().trim_end_matches(".test");
+                sanitize_domain_slug(stripped)
+            }
+            None => sanitize_domain_slug(&cand.name),
+        };
+
+        let mut domain = format!("{base_slug}.test");
+        let count = domain_counts.entry(base_slug.clone()).or_insert(0);
+        *count += 1;
+
+        let mut collision_warning = None;
+        if *count > 1 || assigned_domains.contains(&domain) {
+            let mut suffix = *count;
+            loop {
+                let attempt = format!("{base_slug}-{suffix}.test");
+                if !assigned_domains.contains(&attempt) {
+                    collision_warning = Some(format!(
+                        "Domain collision on '{base_slug}.test'; automatically assigned '{attempt}'."
+                    ));
+                    domain = attempt;
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+        assigned_domains.insert(domain.clone());
+
+        let exists_on_disk = cand.path.is_dir();
+        let (doc_root, is_public_root) = if exists_on_disk {
+            detect_document_root(&cand.path)
+        } else {
+            (cand.path.clone(), false)
+        };
+
+        let slug_part = domain.trim_end_matches(".test");
+        let conf_path = sites_dir.join(format!("brixel-{slug_part}.conf"));
+        let hosts_synced = synced_hosts.contains(&domain);
+
+        results.push(ProjectVhost {
+            name: cand.name,
+            domain,
+            project_path: cand.path.to_string_lossy().to_string(),
+            document_root: doc_root.to_string_lossy().to_string(),
+            is_public_root,
+            is_linked: cand.is_linked,
+            conf_path: conf_path.to_string_lossy().to_string(),
+            hosts_synced,
+            collision_warning,
+            exists_on_disk,
+        });
+    }
+
+    results
+}
+
+/// Regenerates `etc/apache2/sites-enabled/*.conf`, prunes stale Brixel `.conf` files,
+/// runs `httpd.exe -t`, and rolls back on syntax failure.
+pub fn sync_vhosts(cfg: &BrixelConfig) -> Result<VhostSyncResult, String> {
+    let root = Path::new(&cfg.root_path);
+    let sites_dir = root.join("etc").join("apache2").join("sites-enabled");
+    let logs_dir = root.join("tmp");
+    fs::create_dir_all(&sites_dir)
+        .map_err(|e| format!("Failed to create sites-enabled dir: {e}"))?;
+
+    // Snapshot existing brixel-*.conf files for rollback safety
+    let mut snapshot: HashMap<PathBuf, String> = HashMap::new();
+    if let Ok(entries) = fs::read_dir(&sites_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("conf") {
+                if let Ok(text) = fs::read_to_string(&p) {
+                    snapshot.insert(p, text);
+                }
+            }
+        }
+    }
+
+    let projects = scan_projects(cfg);
+    let mut target_confs: HashSet<PathBuf> = HashSet::new();
+
+    for proj in &projects {
+        if !proj.exists_on_disk {
+            continue;
+        }
+        let conf_path = PathBuf::from(&proj.conf_path);
+        let conf_body = render_vhost_conf(
+            &proj.domain,
+            Path::new(&proj.document_root),
+            cfg.apache_port,
+            &logs_dir,
+        )?;
+        atomic_write_file(&conf_path, conf_body.as_bytes())?;
+        target_confs.insert(conf_path);
+    }
+
+    // Prune stale brixel-*.conf files whose projects no longer exist on disk
+    let mut removed_stale_confs = Vec::new();
+    for old_path in snapshot.keys() {
+        let fname = old_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if fname.starts_with("brixel-") && !target_confs.contains(old_path) {
+            if fs::remove_file(old_path).is_ok() {
+                removed_stale_confs.push(fname.to_string());
+            }
+        }
+    }
+
+    // Pre-restart config validation via httpd.exe -t
+    let mut apache_validated = false;
+    let mut validation_message = None;
+    if let Ok((_, apache_dir)) = find_apache_installation(root, cfg.active_apache_version.as_deref()) {
+        if let Some(httpd_exe) = apache_httpd_exe(&apache_dir) {
+            let main_conf = generate_brixel_httpd_conf(cfg, &apache_dir)?;
+            if let Err(err) = test_apache_config(&httpd_exe, &main_conf) {
+                // Roll back newly generated .conf files to snapshot
+                for new_path in &target_confs {
+                    if !snapshot.contains_key(new_path) {
+                        let _ = fs::remove_file(new_path);
+                    }
+                }
+                for (old_path, old_text) in &snapshot {
+                    let _ = atomic_write_file(old_path, old_text.as_bytes());
+                }
+                return Err(format!(
+                    "Apache syntax validation (httpd.exe -t) failed; virtual hosts rolled back:\n{err}"
+                ));
+            }
+            apache_validated = true;
+            validation_message = Some("Apache configuration syntax OK (httpd.exe -t).".to_string());
+        }
+    }
+
+    Ok(VhostSyncResult {
+        projects,
+        removed_stale_confs,
+        apache_validated,
+        validation_message,
+    })
+}
+
+/// Reads currently active `.test` domains inside `# BEGIN BRIXEL` ... `# END BRIXEL` in Windows hosts file.
+pub fn read_brixel_hosts_entries() -> Result<HashSet<String>, String> {
+    let raw = fs::read_to_string(WINDOWS_HOSTS_PATH)
+        .map_err(|e| format!("Failed to read Windows hosts file: {e}"))?;
+    let mut inside = false;
+    let mut domains = HashSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == BEGIN_MARKER {
+            inside = true;
+            continue;
+        }
+        if trimmed == END_MARKER {
+            inside = false;
+            continue;
+        }
+        if inside && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            if parts.len() >= 2 {
+                domains.insert(parts[1].to_lowercase());
+            }
+        }
+    }
+    Ok(domains)
+}
+
+/// Updates only the `# BEGIN BRIXEL` ... `# END BRIXEL` section of Windows hosts file using
+/// a minimal UAC-elevated helper script (keeping the main Brixel GUI unprivileged).
+pub fn sync_windows_hosts_elevated(root: &Path, domains: &[String]) -> Result<String, String> {
+    let mut validated_domains = Vec::new();
+    for d in domains {
+        let clean = validate_test_domain(d)?;
+        validated_domains.push(clean);
+    }
+    validated_domains.sort();
+    validated_domains.dedup();
+
+    let mut block_lines = Vec::new();
+    block_lines.push(BEGIN_MARKER.to_string());
+    for d in &validated_domains {
+        block_lines.push(format!("127.0.0.1 {d}"));
+        block_lines.push(format!("127.0.0.1 www.{d}"));
+    }
+    block_lines.push(END_MARKER.to_string());
+    let brixel_block = block_lines.join("\r\n");
+
+    let helper_script = root.join("tmp").join("brixel-hosts-sync.ps1");
+    let block_file = root.join("tmp").join("brixel-hosts-block.txt");
+    atomic_write_file(&block_file, brixel_block.as_bytes())?;
+
+    // Minimal PowerShell script that ONLY replaces lines between # BEGIN BRIXEL and # END BRIXEL.
+    let ps_script = format!(
+        r#"$ErrorActionPreference = 'Stop'
+$hostsPath = '{hosts}'
+$blockPath = '{block}'
+$newBlock = Get-Content -LiteralPath $blockPath -Raw
+$content = ''
+if (Test-Path -LiteralPath $hostsPath) {{
+    $content = Get-Content -LiteralPath $hostsPath -Raw
+}}
+$pattern = '(?s)# BEGIN BRIXEL.*?# END BRIXEL\r?\n?'
+if ($content -match $pattern) {{
+    $updated = [regex]::Replace($content, $pattern, $newBlock + "`r`n")
+}} else {{
+    $sep = if ($content.Length -gt 0 -and -not $content.EndsWith("`n")) {{ "`r`n" }} else {{ "" }}
+    $updated = $content + $sep + $newBlock + "`r`n"
+}}
+Set-Content -LiteralPath $hostsPath -Value $updated -Encoding Ascii -NoNewline
+"#,
+        hosts = WINDOWS_HOSTS_PATH.replace('\'', "''"),
+        block = block_file.to_string_lossy().replace('\'', "''")
+    );
+    atomic_write_file(&helper_script, ps_script.as_bytes())?;
+
+    // Invoke elevated PowerShell solely for this helper script via Start-Process -Verb RunAs
+    let escaped_script = helper_script.to_string_lossy().replace('\'', "''");
+    let launch_expr = format!(
+        "Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{escaped_script}')"
+    );
+
+    let mut cmd = Command::new("powershell.exe");
+    cmd.arg("-NoProfile")
+        .arg("-NonInteractive")
+        .arg("-Command")
+        .arg(&launch_expr);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd.output();
+    let _ = fs::remove_file(&helper_script);
+    let _ = fs::remove_file(&block_file);
+
+    let out = output.map_err(|e| format!("Failed to invoke UAC hosts helper: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "UAC elevation was cancelled or failed; Windows hosts file was not modified.".to_string()
+        } else {
+            format!("Hosts update failed: {stderr}")
+        });
+    }
+
+    Ok(format!(
+        "Updated Windows hosts file with {} .test domain(s).",
+        validated_domains.len()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn sanitizes_project_names_to_valid_test_domains() {
+        assert_eq!(sanitize_domain_slug("My System v2"), "my-system-v2");
+        assert_eq!(sanitize_domain_slug("  __Laravel App!! "), "laravel-app");
+        assert_eq!(sanitize_domain_slug("..."), "project");
+        assert!(validate_test_domain("my-system-v2.test").is_ok());
+        assert!(validate_test_domain("bad domain.test").is_err());
+        assert!(validate_test_domain("evil.com").is_err());
+    }
+
+    #[test]
+    fn detects_public_document_root_and_renders_forward_slash_conf() {
+        let dir = tempdir().unwrap();
+        let laravel = dir.path().join("My Laravel App");
+        fs::create_dir_all(laravel.join("public")).unwrap();
+        fs::write(laravel.join("public").join("index.php"), b"<?php").unwrap();
+
+        let (doc_root, is_pub) = detect_document_root(&laravel);
+        assert!(is_pub);
+        assert!(doc_root.ends_with("public"));
+
+        let plain = dir.path().join("Plain PHP");
+        fs::create_dir_all(&plain).unwrap();
+        fs::write(plain.join("index.php"), b"<?php").unwrap();
+        let (doc_root2, is_pub2) = detect_document_root(&plain);
+        assert!(!is_pub2);
+        assert_eq!(doc_root2, plain);
+
+        let conf = render_vhost_conf("my-laravel-app.test", &doc_root, 80, dir.path()).unwrap();
+        assert!(!conf.contains('\\'));
+        assert!(conf.contains("ServerName my-laravel-app.test"));
+        assert!(conf.contains("AllowOverride All"));
+        assert!(conf.contains("Require all granted"));
+    }
+
+    #[test]
+    fn resolves_domain_collisions_during_project_scan() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("Brixel");
+        let projects = dir.path().join("Projects");
+        fs::create_dir_all(projects.join("My App")).unwrap();
+        fs::create_dir_all(projects.join("My_App")).unwrap();
+
+        let cfg = BrixelConfig {
+            root_path: root.to_string_lossy().to_string(),
+            projects_dir: Some(projects.to_string_lossy().to_string()),
+            ..BrixelConfig::default()
+        };
+
+        let scanned = scan_projects(&cfg);
+        assert_eq!(scanned.len(), 2);
+        let domains: HashSet<String> = scanned.iter().map(|p| p.domain.clone()).collect();
+        assert_eq!(domains.len(), 2);
+        assert!(domains.contains("my-app.test"));
+        assert!(domains.contains("my-app-2.test"));
+        assert!(scanned.iter().any(|p| p.collision_warning.is_some()));
+    }
+}
+
